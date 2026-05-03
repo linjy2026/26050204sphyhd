@@ -42,11 +42,11 @@ interface SimulcastConfig {
 
 const DEFAULT_CONFIG: SimulcastConfig = {
   strategy: LayerSelectionStrategy.ADAPTIVE,
-  defaultPreferredLayer: { spatialLayer: 2, temporalLayer: 2 },
+  defaultPreferredLayer: { spatialLayer: 0, temporalLayer: 0 },
   bitrateThresholds: {
-    low: 500000,
-    medium: 1500000,
-    high: 3000000,
+    low: 300000,
+    medium: 800000,
+    high: 2000000,
   },
   enableTemporalLayerSwitching: true,
   enableSpatialLayerSwitching: true,

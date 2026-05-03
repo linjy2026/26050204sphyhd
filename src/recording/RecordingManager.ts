@@ -469,25 +469,52 @@ class RecordingManager extends EventEmitter {
     // Log level
     args.push('-loglevel', 'warning');
 
-    // RTP input
-    args.push('-protocol_whitelist', 'rtp,rtcp,udp,file');
-    args.push('-i', `rtp://${localIp}:${localPort}?rtcpport=${localPort + 1}`);
+    // Enable RTP reordering and jitter buffer BEFORE input
+    // These are crucial for handling network jitter and packet reordering
+    args.push('-max_delay', '500000');
+    args.push('-reorder_queue_size', '500');
+    args.push('-rtbufsize', '30000000');
+
+    // RTP input with proper protocol handling
+    args.push('-protocol_whitelist', 'rtp,rtcp,udp,file,rtp_mpegts');
+    
+    // Use SDP or RTP with proper buffer settings
+    // The ?buffer_size increases UDP socket buffer
+    args.push('-i', `rtp://${localIp}:${localPort}?rtcpport=${localPort + 1}&buffer_size=1048576`);
+
+    // For video, add additional buffering and frame ordering
+    if (kind === 'video') {
+      // Thread queue size for frame processing
+      args.push('-thread_queue_size', '1024');
+      
+      // Additional input buffer for video
+      args.push('-avioflags', 'direct');
+    }
 
     // Codec settings based on format
     if (this.config.format === 'webm') {
       if (kind === 'video') {
+        // For WebM, we can still use copy but with cluster settings
         args.push('-c:v', 'copy');
+        // Cluster size for better streaming and error resilience
+        args.push('-cluster_size_limit', '5000000');
+        args.push('-cluster_time_limit', '1000');
       }
       if (kind === 'audio') {
         args.push('-c:a', 'copy');
       }
       args.push('-f', 'webm');
+      // Add cues for seeking
+      args.push('-write_cues', '1');
     } else if (this.config.format === 'mp4') {
       if (kind === 'video') {
         if (this.config.videoCodec === 'h264') {
           args.push('-c:v', 'libx264');
           args.push('-preset', 'ultrafast');
           args.push('-crf', '23');
+          // Add B-frame handling and better error resilience
+          args.push('-x264-params', 'bframes=0:nal-hrd=cbr:force-cfr=1');
+          args.push('-tune', 'zerolatency');
         } else {
           args.push('-c:v', 'copy');
         }
@@ -502,8 +529,16 @@ class RecordingManager extends EventEmitter {
         }
       }
       args.push('-f', 'mp4');
-      args.push('-movflags', '+faststart');
+      // Use fragment for better streaming and error recovery
+      args.push('-movflags', '+faststart+empty_moov+default_base_moof');
+      // Fragment size for better resilience
+      args.push('-frag_duration', '2000000');
+      args.push('-min_frag_duration', '1000000');
     }
+
+    // Add timing information for better synchronization
+    args.push('-copyts');
+    args.push('-start_at_zero');
 
     // Output file
     args.push('-y', outputPath);
