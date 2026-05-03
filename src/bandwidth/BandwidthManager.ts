@@ -83,11 +83,30 @@ interface BandwidthManagerConfig {
       lossRate: number;
       rtt: number;
     };
+    // Hysteresis thresholds to prevent oscillation
+    // When IMPROVING, network must be better than these to upgrade state
+    hysteresis: {
+      warningToNormal: {
+        lossRate: number;
+        rtt: number;
+      };
+      congestedToWarning: {
+        lossRate: number;
+        rtt: number;
+      };
+      severeToCongested: {
+        lossRate: number;
+        rtt: number;
+      };
+    };
   };
   bitrateAdjustment: {
     increaseStep: number;
     decreaseStep: number;
     maxIncreaseRatio: number;
+    // Minimum time in state before allowing increase (prevents rapid oscillation)
+    minTimeInStateBeforeIncrease: number;
+    minTimeInStateBeforeDecrease: number;
   };
 }
 
@@ -99,22 +118,40 @@ const DEFAULT_CONFIG: BandwidthManagerConfig = {
   smoothingFactor: 0.3,
   congestionThresholds: {
     warning: {
-      lossRate: 0.01,
-      rtt: 200,
+      lossRate: 0.01,  // 1%
+      rtt: 200,          // 200ms
     },
     congested: {
-      lossRate: 0.05,
-      rtt: 500,
+      lossRate: 0.05,    // 5%
+      rtt: 500,            // 500ms
     },
     severe: {
-      lossRate: 0.10,
-      rtt: 1000,
+      lossRate: 0.10,      // 10%
+      rtt: 1000,             // 1000ms
+    },
+    // Hysteresis thresholds - more strict when IMPROVING to prevent oscillation
+    // Network must be significantly better before upgrading state
+    hysteresis: {
+      warningToNormal: {
+        lossRate: 0.003,  // 0.3% - much better than warning threshold
+        rtt: 100,          // 100ms
+      },
+      congestedToWarning: {
+        lossRate: 0.02,     // 2% - better than congested threshold
+        rtt: 300,            // 300ms
+      },
+      severeToCongested: {
+        lossRate: 0.07,      // 7% - better than severe threshold
+        rtt: 700,             // 700ms
+      },
     },
   },
   bitrateAdjustment: {
-    increaseStep: 100000,
-    decreaseStep: 200000,
-    maxIncreaseRatio: 1.1,
+    increaseStep: 50000,      // 50kbps per increase (more conservative)
+    decreaseStep: 200000,        // 200kbps per decrease (more aggressive)
+    maxIncreaseRatio: 1.05,      // Max 5% increase per step (prevents spikes)
+    minTimeInStateBeforeIncrease: 5000,  // 5 seconds in state before allowing increase
+    minTimeInStateBeforeDecrease: 1000,    // 1 second before allowing decrease (faster reaction to congestion)
   },
 };
 
@@ -554,9 +591,17 @@ class BandwidthManager extends EventEmitter {
       }
     }
     
-    // Determine congestion state
-    const newState = this.determineCongestionState(status.lossRate, status.rtt);
+    // Calculate time in current state
+    const timeInState = Date.now() - status.lastStateChange;
     
+    // Determine congestion state with hysteresis
+    const newState = this.determineCongestionState(
+      status.lossRate, 
+      status.rtt,
+      status.congestionState
+    );
+    
+    // Check if state has changed
     if (newState !== status.congestionState) {
       const previousState = status.congestionState;
       status.congestionState = newState;
@@ -570,8 +615,15 @@ class BandwidthManager extends EventEmitter {
         newState,
       });
       
-      // Adjust bitrate based on congestion
-      this.adjustBitrate(userId, newState);
+      // Reset time in state for the new state
+      const newTimeInState = 0;
+      
+      // Always call adjustBitrate on state change
+      this.adjustBitrate(userId, newState, newTimeInState);
+    } else {
+      // State hasn't changed, but we may still need to adjust bitrate
+      // e.g., gradually increase in NORMAL state, or check if it's time to decrease
+      this.adjustBitrate(userId, status.congestionState, timeInState);
     }
   }
 
@@ -583,26 +635,74 @@ class BandwidthManager extends EventEmitter {
     this.emit('consumerStats', stats);
   }
 
-  private determineCongestionState(lossRate: number, rtt: number): CongestionState {
+  private determineCongestionState(
+    lossRate: number, 
+    rtt: number, 
+    currentState: CongestionState
+  ): CongestionState {
     const thresholds = this.config.congestionThresholds;
+    const hysteresis = thresholds.hysteresis;
     
     if (lossRate >= thresholds.severe.lossRate || rtt >= thresholds.severe.rtt) {
       return CongestionState.SEVERE;
     }
     
     if (lossRate >= thresholds.congested.lossRate || rtt >= thresholds.congested.rtt) {
-      return CongestionState.CONGESTED;
+      if (currentState === CongestionState.NORMAL || currentState === CongestionState.WARNING) {
+        return CongestionState.CONGESTED;
+      }
     }
     
     if (lossRate >= thresholds.warning.lossRate || rtt >= thresholds.warning.rtt) {
+      if (currentState === CongestionState.NORMAL) {
+        return CongestionState.WARNING;
+      }
+    }
+    
+    if (currentState === CongestionState.SEVERE) {
+      if (lossRate < hysteresis.severeToCongested.lossRate && 
+          rtt < hysteresis.severeToCongested.rtt) {
+        if (lossRate < hysteresis.congestedToWarning.lossRate && 
+            rtt < hysteresis.congestedToWarning.rtt) {
+          if (lossRate < hysteresis.warningToNormal.lossRate && 
+              rtt < hysteresis.warningToNormal.rtt) {
+            return CongestionState.NORMAL;
+          }
+          return CongestionState.WARNING;
+        }
+        return CongestionState.CONGESTED;
+      }
+      return CongestionState.SEVERE;
+    }
+    
+    if (currentState === CongestionState.CONGESTED) {
+      if (lossRate < hysteresis.congestedToWarning.lossRate && 
+          rtt < hysteresis.congestedToWarning.rtt) {
+        if (lossRate < hysteresis.warningToNormal.lossRate && 
+            rtt < hysteresis.warningToNormal.rtt) {
+          return CongestionState.NORMAL;
+        }
+        return CongestionState.WARNING;
+      }
+      return CongestionState.CONGESTED;
+    }
+    
+    if (currentState === CongestionState.WARNING) {
+      if (lossRate < hysteresis.warningToNormal.lossRate && 
+          rtt < hysteresis.warningToNormal.rtt) {
+        return CongestionState.NORMAL;
+      }
       return CongestionState.WARNING;
     }
     
     return CongestionState.NORMAL;
   }
 
-  private adjustBitrate(userId: string, state: CongestionState): void {
-    // Get actual reference from Map, not a copy
+  private adjustBitrate(
+    userId: string, 
+    state: CongestionState,
+    timeInState: number
+  ): void {
     const status = this.userNetworkStatus.get(userId);
     if (!status) {
       console.warn(`[BandwidthManager] adjustBitrate: User ${userId} not found in status map`);
@@ -611,66 +711,88 @@ class BandwidthManager extends EventEmitter {
 
     const adjustment = this.config.bitrateAdjustment;
     const previousTarget = status.targetBitrate;
+    let shouldAdjust = false;
+    let isImproving = false;
     
     switch (state) {
       case CongestionState.NORMAL:
-        // Increase bitrate gradually
-        const maxIncrease = status.targetBitrate * adjustment.maxIncreaseRatio;
-        status.targetBitrate = Math.min(
-          this.config.maxBitrate,
-          Math.min(maxIncrease, status.targetBitrate + adjustment.increaseStep)
-        );
+        // Only increase if we've been in NORMAL state long enough
+        if (timeInState >= adjustment.minTimeInStateBeforeIncrease) {
+          const maxIncrease = status.targetBitrate * adjustment.maxIncreaseRatio;
+          const newTarget = Math.min(
+            this.config.maxBitrate,
+            Math.min(maxIncrease, status.targetBitrate + adjustment.increaseStep)
+          );
+          if (newTarget > status.targetBitrate) {
+            status.targetBitrate = newTarget;
+            shouldAdjust = true;
+            isImproving = true;
+          }
+        }
         break;
         
       case CongestionState.WARNING:
-        // Slight decrease
-        status.targetBitrate = Math.max(
-          this.config.minBitrate,
-          status.targetBitrate - adjustment.decreaseStep / 2
-        );
+        // Can decrease, but check minimum time
+        if (timeInState >= adjustment.minTimeInStateBeforeDecrease) {
+          const newTarget = Math.max(
+            this.config.minBitrate,
+            status.targetBitrate - adjustment.decreaseStep / 2
+          );
+          if (newTarget < status.targetBitrate) {
+            status.targetBitrate = newTarget;
+            shouldAdjust = true;
+          }
+        }
         break;
         
       case CongestionState.CONGESTED:
-        // Significant decrease
-        status.targetBitrate = Math.max(
+        // Immediate decrease without waiting
+        const newTargetCongested = Math.max(
           this.config.minBitrate,
           status.targetBitrate - adjustment.decreaseStep
         );
+        if (newTargetCongested < status.targetBitrate) {
+          status.targetBitrate = newTargetCongested;
+          shouldAdjust = true;
+        }
         break;
         
       case CongestionState.SEVERE:
-        // Aggressive drop to minimum
-        status.targetBitrate = this.config.minBitrate;
+        // Immediate drop to minimum
+        if (status.targetBitrate > this.config.minBitrate) {
+          status.targetBitrate = this.config.minBitrate;
+          shouldAdjust = true;
+        }
         break;
     }
     
-    // Update available bitrate
     status.availableBitrate = status.targetBitrate;
     
-    if (previousTarget !== status.targetBitrate) {
+    if (shouldAdjust) {
       console.log(
         `[BandwidthManager] User ${userId} target bitrate adjusted: ` +
-        `${previousTarget} -> ${status.targetBitrate} (state: ${state})`
+        `${previousTarget} -> ${status.targetBitrate} (state: ${state}, ` +
+        `timeInState: ${Math.round(timeInState)}ms)`
       );
+      
+      this.emit('bitrateAdjusted', {
+        userId,
+        state,
+        previousBitrate: status.currentBitrate,
+        newTargetBitrate: status.targetBitrate,
+        isImproving,
+      });
+      
+      const bandwidthEstimate: BandwidthEstimate = {
+        userId,
+        timestamp: Date.now(),
+        uplinkBitrate: status.currentBitrate,
+        downlinkBitrate: status.currentBitrate,
+        availableBitrate: status.availableBitrate,
+      };
+      
+      this.emit('bandwidthEstimate', bandwidthEstimate);
     }
-    
-    this.emit('bitrateAdjusted', {
-      userId,
-      state,
-      previousBitrate: status.currentBitrate,
-      newTargetBitrate: status.targetBitrate,
-    });
-    
-    // Emit bandwidth estimate for simulcast manager
-    const bandwidthEstimate: BandwidthEstimate = {
-      userId,
-      timestamp: Date.now(),
-      uplinkBitrate: status.currentBitrate,
-      downlinkBitrate: status.currentBitrate,
-      availableBitrate: status.availableBitrate,
-    };
-    
-    this.emit('bandwidthEstimate', bandwidthEstimate);
   }
 
   getUserNetworkStatus(userId: string): UserNetworkStatus {
