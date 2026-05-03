@@ -69,6 +69,7 @@ interface BandwidthManagerConfig {
   minBitrate: number;
   maxBitrate: number;
   initialBitrate: number;
+  smoothingFactor: number;
   congestionThresholds: {
     warning: {
       lossRate: number;
@@ -94,7 +95,8 @@ const DEFAULT_CONFIG: BandwidthManagerConfig = {
   pollInterval: 1000,
   minBitrate: 100000,
   maxBitrate: 5000000,
-  initialBitrate: 1000000,
+  initialBitrate: 300000,
+  smoothingFactor: 0.3,
   congestionThresholds: {
     warning: {
       lossRate: 0.01,
@@ -504,18 +506,53 @@ class BandwidthManager extends EventEmitter {
   }
 
   private analyzeTransportStats(userId: string, stats: TransportStats): void {
-    const status = this.getUserNetworkStatus(userId);
-    
-    // Update current bitrate
-    status.currentBitrate = stats.bitrateReceived;
-    
-    // Calculate loss rate
-    if (stats.packetsReceived > 0) {
-      status.lossRate = stats.packetsLost / (stats.packetsReceived + stats.packetsLost);
+    // Get actual reference to modify
+    const status = this.userNetworkStatus.get(userId);
+    if (!status) {
+      // Initialize if not exists
+      this.getUserNetworkStatus(userId);
+      return;
     }
     
-    // Update RTT
-    status.rtt = stats.rtt;
+    // Apply weighted moving average for bitrate
+    const rawBitrate = stats.bitrateReceived;
+    if (rawBitrate > 0) {
+      if (status.currentBitrate === this.config.initialBitrate) {
+        // First valid measurement - use directly
+        status.currentBitrate = rawBitrate;
+      } else {
+        // Apply EWMA smoothing
+        // smoothed = alpha * new + (1 - alpha) * old
+        status.currentBitrate = 
+          this.config.smoothingFactor * rawBitrate + 
+          (1 - this.config.smoothingFactor) * status.currentBitrate;
+      }
+    }
+    
+    // Calculate loss rate with smoothing
+    if (stats.packetsReceived > 0) {
+      const rawLossRate = stats.packetsLost / (stats.packetsReceived + stats.packetsLost);
+      if (status.lossRate === 0 && rawLossRate > 0) {
+        // First loss measurement
+        status.lossRate = rawLossRate;
+      } else if (rawLossRate > 0 || status.lossRate > 0) {
+        // Apply smoothing for loss rate
+        status.lossRate = 
+          this.config.smoothingFactor * rawLossRate + 
+          (1 - this.config.smoothingFactor) * status.lossRate;
+      }
+    }
+    
+    // Update RTT with smoothing
+    if (stats.rtt > 0) {
+      if (status.rtt === 0) {
+        status.rtt = stats.rtt;
+      } else {
+        status.rtt = 
+          this.config.smoothingFactor * stats.rtt + 
+          (1 - this.config.smoothingFactor) * status.rtt;
+      }
+    }
     
     // Determine congestion state
     const newState = this.determineCongestionState(status.lossRate, status.rtt);
@@ -565,12 +602,19 @@ class BandwidthManager extends EventEmitter {
   }
 
   private adjustBitrate(userId: string, state: CongestionState): void {
-    const status = this.getUserNetworkStatus(userId);
+    // Get actual reference from Map, not a copy
+    const status = this.userNetworkStatus.get(userId);
+    if (!status) {
+      console.warn(`[BandwidthManager] adjustBitrate: User ${userId} not found in status map`);
+      return;
+    }
+
     const adjustment = this.config.bitrateAdjustment;
+    const previousTarget = status.targetBitrate;
     
     switch (state) {
       case CongestionState.NORMAL:
-        // Increase bitrate
+        // Increase bitrate gradually
         const maxIncrease = status.targetBitrate * adjustment.maxIncreaseRatio;
         status.targetBitrate = Math.min(
           this.config.maxBitrate,
@@ -579,7 +623,7 @@ class BandwidthManager extends EventEmitter {
         break;
         
       case CongestionState.WARNING:
-        // Slight decrease or hold
+        // Slight decrease
         status.targetBitrate = Math.max(
           this.config.minBitrate,
           status.targetBitrate - adjustment.decreaseStep / 2
@@ -595,13 +639,20 @@ class BandwidthManager extends EventEmitter {
         break;
         
       case CongestionState.SEVERE:
-        // Drop to minimum
+        // Aggressive drop to minimum
         status.targetBitrate = this.config.minBitrate;
         break;
     }
     
-    // Calculate available bitrate based on network conditions
+    // Update available bitrate
     status.availableBitrate = status.targetBitrate;
+    
+    if (previousTarget !== status.targetBitrate) {
+      console.log(
+        `[BandwidthManager] User ${userId} target bitrate adjusted: ` +
+        `${previousTarget} -> ${status.targetBitrate} (state: ${state})`
+      );
+    }
     
     this.emit('bitrateAdjusted', {
       userId,

@@ -254,6 +254,16 @@ class SignalingHandler extends EventEmitter {
       return;
     }
 
+    // Send BYE to all other participants first
+    this.signalingServer.broadcastToRoom(roomId, {
+      type: 'bye',
+      data: { 
+        userId, 
+        reason: 'user left room',
+        timestamp: Date.now(),
+      },
+    }, connectionId);
+
     // Cleanup media connections
     await this.connectionManager.cleanupParticipant(roomId, userId);
 
@@ -275,7 +285,7 @@ class SignalingHandler extends EventEmitter {
       }, connectionId);
     }
 
-    console.log(`User ${userId} left room ${roomId}`);
+    console.log(`User ${userId} left room ${roomId}, bye message sent`);
   }
 
   private async handleGetRouterRtpCapabilities(
@@ -854,6 +864,16 @@ class SignalingHandler extends EventEmitter {
     const roomId = this.connectionToRoomId.get(connectionId);
 
     if (userId && roomId) {
+      // Send BYE to all other participants first (synchronous)
+      this.signalingServer.broadcastToRoom(roomId, {
+        type: 'bye',
+        data: { 
+          userId, 
+          reason: 'user disconnected',
+          timestamp: Date.now(),
+        },
+      }, connectionId);
+
       // Cleanup media connections
       this.connectionManager.cleanupParticipant(roomId, userId)
         .then(() => {
@@ -866,7 +886,7 @@ class SignalingHandler extends EventEmitter {
             data: { userId },
           }, connectionId);
 
-          console.log(`User ${userId} disconnected from room ${roomId}`);
+          console.log(`User ${userId} disconnected from room ${roomId}, bye message sent`);
         })
         .catch((error) => {
           console.error(`Error cleaning up participant ${userId}:`, error);

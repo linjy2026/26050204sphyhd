@@ -66,6 +66,7 @@ export type SignalingMessageType =
   | 'joinRoom'
   | 'leaveRoom'
   | 'disconnect'
+  | 'bye'
   
   // WebRTC 相关
   | 'createTransport'
