@@ -25,6 +25,12 @@ class ConnectionManager extends EventEmitter {
   private roomToRouterId: Map<string, string> = new Map();
   private participantTransports: Map<string, Map<string, ParticipantTransports>> = new Map();
   private participantMedias: Map<string, Map<string, ParticipantMedias>> = new Map();
+  
+  private cleaningParticipants: Set<string> = new Set();
+
+  private getParticipantKey(roomId: string, userId: string): string {
+    return `${roomId}:${userId}`;
+  }
 
   constructor(mediaServer: MediaServer) {
     super();
@@ -401,39 +407,64 @@ class ConnectionManager extends EventEmitter {
   }
 
   async cleanupParticipant(roomId: string, userId: string): Promise<void> {
-    const medias = this.participantMedias.get(roomId);
-    if (medias) {
-      const participantMedias = medias.get(userId);
-      if (participantMedias) {
-        // Close all consumers
-        for (const [consumerId] of participantMedias.consumers) {
-          await this.closeConsumer(roomId, userId, consumerId);
-        }
-
-        // Close all producers
-        for (const [producerId] of participantMedias.producers) {
-          await this.closeProducer(roomId, userId, producerId);
-        }
-
-        medias.delete(userId);
-      }
+    const participantKey = this.getParticipantKey(roomId, userId);
+    
+    if (this.cleaningParticipants.has(participantKey)) {
+      console.log(`[ConnectionManager] Participant ${userId} in room ${roomId} is already being cleaned up, skipping`);
+      return;
     }
+    
+    this.cleaningParticipants.add(participantKey);
+    console.log(`[ConnectionManager] Starting cleanup for participant ${userId} in room ${roomId}`);
+    
+    try {
+      const medias = this.participantMedias.get(roomId);
+      if (medias) {
+        const participantMedias = medias.get(userId);
+        if (participantMedias) {
+          const consumerIds = Array.from(participantMedias.consumers.keys());
+          for (const consumerId of consumerIds) {
+            if (this.cleaningParticipants.has(participantKey)) {
+              await this.closeConsumer(roomId, userId, consumerId);
+            }
+          }
 
-    const transports = this.participantTransports.get(roomId);
-    if (transports) {
-      const participantTransports = transports.get(userId);
-      if (participantTransports) {
-        if (participantTransports.sendTransport) {
-          participantTransports.sendTransport.close();
+          const producerIds = Array.from(participantMedias.producers.keys());
+          for (const producerId of producerIds) {
+            if (this.cleaningParticipants.has(participantKey)) {
+              await this.closeProducer(roomId, userId, producerId);
+            }
+          }
+
+          medias.delete(userId);
         }
-        if (participantTransports.recvTransport) {
-          participantTransports.recvTransport.close();
-        }
-        transports.delete(userId);
       }
-    }
 
-    console.log(`Participant ${userId} cleaned up from room ${roomId}`);
+      const transports = this.participantTransports.get(roomId);
+      if (transports) {
+        const participantTransports = transports.get(userId);
+        if (participantTransports) {
+          if (participantTransports.sendTransport) {
+            try {
+              participantTransports.sendTransport.close();
+            } catch (e) {
+              console.warn(`[ConnectionManager] Error closing send transport:`, e);
+            }
+          }
+          if (participantTransports.recvTransport) {
+            try {
+              participantTransports.recvTransport.close();
+            } catch (e) {
+              console.warn(`[ConnectionManager] Error closing recv transport:`, e);
+            }
+          }
+          transports.delete(userId);
+        }
+      }
+    } finally {
+      this.cleaningParticipants.delete(participantKey);
+      console.log(`[ConnectionManager] Finished cleanup for participant ${userId} in room ${roomId}`);
+    }
   }
 
   async cleanupRoom(roomId: string): Promise<void> {

@@ -66,8 +66,16 @@ class MediaServer extends EventEmitter {
         clockRate: 48000,
         channels: 2,
         preferredPayloadType: 111,
+        parameters: {
+          'maxplaybackrate': 48000,
+          'minptime': 10,
+          'ptime': 20,
+          'useinbandfec': 1,
+          'usedtx': 0,
+        },
         rtcpFeedback: [
           { type: 'transport-cc' },
+          { type: 'nack' },
         ],
       },
       {

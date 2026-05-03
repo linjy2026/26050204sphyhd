@@ -174,6 +174,12 @@ class SimulcastManager extends EventEmitter {
       layer = this.getClosestAvailableLayer(layer, producerInfo);
     }
 
+    // Check if this is actually a layer change
+    const isLayerChange = 
+      info.currentLayer === null ||
+      info.currentLayer.spatialLayer !== layer.spatialLayer ||
+      info.currentLayer.temporalLayer !== layer.temporalLayer;
+
     // Update preferred layer
     info.preferredLayer = layer;
 
@@ -186,12 +192,38 @@ class SimulcastManager extends EventEmitter {
           spatialLayer: layer.spatialLayer,
           temporalLayer: layer.temporalLayer,
         });
+        
+        const previousLayer = info.currentLayer;
         info.currentLayer = layer;
         console.log(`[SimulcastManager] Set preferred layer for consumer ${consumer.id}: ${JSON.stringify(layer)}`);
+        
+        // CRITICAL FIX: When switching to a HIGHER spatial layer, we MUST request a key frame (PLI)
+        // Otherwise, the decoder cannot decode the new layer until the next natural key frame
+        if (isLayerChange && previousLayer !== null) {
+          const isSpatialUpgrade = layer.spatialLayer > previousLayer.spatialLayer;
+          const isAnySpatialChange = layer.spatialLayer !== previousLayer.spatialLayer;
+          
+          if (isSpatialUpgrade || isAnySpatialChange) {
+            console.log(
+              `[SimulcastManager] Spatial layer change detected (${previousLayer.spatialLayer} -> ${layer.spatialLayer}), ` +
+              `requesting key frame via PLI for consumer ${consumer.id}`
+            );
+            
+            // Request key frame using PLI (Picture Loss Indication)
+            try {
+              await consumer.requestKeyFrame();
+              console.log(`[SimulcastManager] Key frame requested successfully for consumer ${consumer.id}`);
+            } catch (pliError) {
+              console.warn(`[SimulcastManager] Failed to request key frame:`, pliError);
+            }
+          }
+        }
         
         this.emit('preferredLayerSet', {
           consumerId: consumer.id,
           layer,
+          previousLayer,
+          requestedKeyFrame: isLayerChange && previousLayer !== null,
         });
       } catch (error) {
         console.error(`[SimulcastManager] Failed to set preferred layers:`, error);
